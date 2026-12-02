@@ -79,6 +79,10 @@ pub struct AppState {
     /// forward it to the upstream terminal's clipboard — covering the
     /// SSH case where `arboard` would only reach the remote machine.
     pub pending_osc52_copy: Option<String>,
+    /// Agent preselected in the spawn popup, from
+    /// `@agent-sidebar-default-agent`. Loaded once in `app::setup`; empty
+    /// (tests, unset option) falls back to the first entry of `AGENTS`.
+    pub spawn_default_agent: String,
     pub pet_state: crate::ui::pet::PetState,
     /// Pet animation X position (character offset from left of bottom panel).
     pub pet_x: u16,
@@ -157,6 +161,7 @@ impl AppState {
             popup: PopupState::None,
             notices: NoticesState::default(),
             pending_osc52_copy: None,
+            spawn_default_agent: String::new(),
             pet_state: crate::ui::pet::PetState::Idle,
             pet_x: crate::ui::pet::PET_HOME_X,
             pet_frame: 0,

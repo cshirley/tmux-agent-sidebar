@@ -49,12 +49,15 @@ pub(in crate::cli::hook) fn on_stop(
         tmux::set_pane_option(pane, tmux::PANE_PROMPT_SOURCE, "response");
     }
     let bg_shell_live = !tmux::get_pane_option_value(pane, tmux::PANE_BG_CMD).is_empty();
-    // `Stop` is emitted for the parent turn, and Claude Code `Task` subagents
-    // are synchronous: once the parent reaches Stop, no child should still be
-    // running. Treat any leftover list as stale state from a missed or
-    // mismatched SubagentStop and clear it before `mark_task_reset`, whose
-    // guard intentionally skips writes while subagents are active.
-    tmux::unset_pane_option(pane, tmux::PANE_SUBAGENTS);
+    // Claude Code `Task` subagents are synchronous: once the parent reaches
+    // Stop, no child should still be running — clear any leftover list.
+    // Pi `subagent` children can outlive `agent_settled` between tool waves;
+    // keep `@pane_subagents` until `subagent-sync` drains it.
+    let subagents_live = !tmux::get_pane_option_value(pane, tmux::PANE_SUBAGENTS).is_empty();
+    let preserve_subagents = ctx.agent == tmux::PI_AGENT && subagents_live;
+    if !preserve_subagents {
+        tmux::unset_pane_option(pane, tmux::PANE_SUBAGENTS);
+    }
     if bg_shell_live {
         tmux::unset_pane_option(pane, tmux::PANE_WAIT_REASON);
     } else {
@@ -288,6 +291,40 @@ mod tests {
             Some("idle")
         );
         assert!(!tmux::test_mock::contains(pane, tmux::PANE_STARTED_AT));
+    }
+
+    #[test]
+    fn on_stop_preserves_subagents_for_pi_while_children_run() {
+        let _guard = tmux::test_mock::install();
+        let pane = "%STOP_PI_SUBAGENTS";
+        tmux::test_mock::set(
+            pane,
+            tmux::PANE_SUBAGENTS,
+            "phase-code:call-1,phase-test:call-2",
+        );
+        let ctx = AgentContext {
+            agent: tmux::PI_AGENT,
+            cwd: "/repo",
+            permission_mode: "",
+            worktree: &None,
+            session_id: &None,
+        };
+
+        on_stop(
+            pane,
+            &ctx,
+            "",
+            None,
+            &desktop_notification::DesktopNotificationSettings {
+                enabled: false,
+                events: Default::default(),
+            },
+        );
+
+        assert!(
+            tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS),
+            "Pi Stop while subagents active must not wipe the tree"
+        );
     }
 
     #[test]

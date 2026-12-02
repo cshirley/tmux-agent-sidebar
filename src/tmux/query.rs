@@ -291,7 +291,10 @@ fn parse_pane_fields_with_processes(
     // is gone. Subsequent polls short-circuit at the `AgentType::from_label`
     // check above once `@pane_agent` has been cleared. Claude is excluded
     // because its SessionEnd hook drives cleanup instead.
-    if matches!(agent, AgentType::Codex | AgentType::OpenCode | AgentType::Pi) && is_shell_command(current_command)
+    if matches!(
+        agent,
+        AgentType::Codex | AgentType::OpenCode | AgentType::Pi
+    ) && is_shell_command(current_command)
     {
         let agent_still_alive = pane_pid
             .and_then(|pid| {
@@ -465,8 +468,12 @@ fn pane_output_needs_process_snapshot(all_panes_output: &str) -> bool {
         if pane_fields[pane_line_field::AGENT].is_empty() {
             return true;
         }
-        AgentType::from_label(&pane_fields[pane_line_field::AGENT])
-            .is_some_and(|agent| matches!(agent, AgentType::Codex | AgentType::OpenCode | AgentType::Pi))
+        AgentType::from_label(&pane_fields[pane_line_field::AGENT]).is_some_and(|agent| {
+            matches!(
+                agent,
+                AgentType::Codex | AgentType::OpenCode | AgentType::Pi
+            )
+        })
     })
 }
 
@@ -1206,21 +1213,11 @@ mod tests {
         let parts = field_strings(&fields);
         let snapshot = process_snapshot("200 1 zsh zsh -c pi\n201 200 pi pi\n");
 
-        let pane_info =
-            parse_pane_fields_with_processes(&parts, Some(&snapshot)).expect("pi pane");
+        let pane_info = parse_pane_fields_with_processes(&parts, Some(&snapshot)).expect("pi pane");
         assert_eq!(pane_info.agent, AgentType::Pi);
-        assert_eq!(
-            test_mock::get(pane, PANE_AGENT).as_deref(),
-            Some("pi")
-        );
-        assert_eq!(
-            test_mock::get(pane, PANE_STATUS).as_deref(),
-            Some("idle")
-        );
-        assert_eq!(
-            test_mock::get(pane, PANE_CWD).as_deref(),
-            Some("/repo/pi")
-        );
+        assert_eq!(test_mock::get(pane, PANE_AGENT).as_deref(), Some("pi"));
+        assert_eq!(test_mock::get(pane, PANE_STATUS).as_deref(), Some("idle"));
+        assert_eq!(test_mock::get(pane, PANE_CWD).as_deref(), Some("/repo/pi"));
     }
 
     // ─── finalize_sessions ─────────────────────────────────────────

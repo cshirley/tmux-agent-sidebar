@@ -20,16 +20,23 @@ pub(crate) fn cmd_hook(args: &[String]) -> i32 {
         return 0;
     }
 
-    let Some(adapter) = resolve_adapter(agent_name) else {
-        return 0;
-    };
-
     let pane = tmux_pane();
     if pane.is_empty() {
         return 0;
     }
 
     let input = read_stdin_json();
+
+    // Pi-only: replace the full subagent tree in one RMW (parallel `tasks[]`
+    // and concurrent tool calls). Not routed through EventAdapter.
+    if agent_name == crate::tmux::PI_AGENT && event_name == "subagent-sync" {
+        return handlers::on_subagent_sync(&pane, &input);
+    }
+
+    let Some(adapter) = resolve_adapter(agent_name) else {
+        return 0;
+    };
+
     let Some(event) = adapter.parse(event_name, &input) else {
         return 0;
     };

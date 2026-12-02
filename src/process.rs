@@ -100,17 +100,14 @@ impl ProcessSnapshot {
 
     /// Return the first known agent binary found in the pane process tree.
     pub(crate) fn detect_agent_in_tree(&self, seed_pids: &[u32]) -> Option<AgentType> {
-        for agent in [
+        [
             AgentType::Claude,
             AgentType::Codex,
             AgentType::OpenCode,
             AgentType::Pi,
-        ] {
-            if self.tree_has_agent(seed_pids, &agent) {
-                return Some(agent);
-            }
-        }
-        None
+        ]
+        .into_iter()
+        .find(|agent| self.tree_has_agent(seed_pids, agent))
     }
 
     pub(crate) fn command_lines_for_tree(&self, seed_pids: &[u32]) -> Vec<String> {
@@ -138,6 +135,19 @@ pub(crate) fn command_basename(command: &str) -> &str {
 pub(crate) fn process_matches_agent(info: &ProcessInfo, agent_name: &str) -> bool {
     if command_basename(&info.comm) == agent_name {
         return true;
+    }
+
+    if agent_name == "pi" {
+        if matches!(command_basename(&info.comm), "pi" | "pi-cursor") {
+            return true;
+        }
+        let args = info.args.as_str();
+        if args.contains("pi-coding-agent")
+            || args.contains("@rahularya01/pi-cursor")
+            || args.contains("@earendil-works/pi-coding-agent")
+        {
+            return true;
+        }
     }
 
     let Some(command) = info.args.split_whitespace().next() else {
@@ -188,9 +198,8 @@ mod tests {
 
     #[test]
     fn detect_agent_in_tree_prefers_first_match() {
-        let snapshot = ProcessSnapshot::from_ps_output(
-            "100 1 zsh zsh -c pi\n101 100 pi pi --mode rpc\n",
-        );
+        let snapshot =
+            ProcessSnapshot::from_ps_output("100 1 zsh zsh -c pi\n101 100 pi pi --mode rpc\n");
         assert_eq!(snapshot.detect_agent_in_tree(&[100]), Some(AgentType::Pi));
     }
 
@@ -216,6 +225,13 @@ mod tests {
                 args: "/usr/local/bin/not-opencode".to_string(),
             },
             "opencode",
+        ));
+        assert!(process_matches_agent(
+            &ProcessInfo {
+                comm: "node".to_string(),
+                args: "node /path/@rahularya01/pi-cursor/dist/cli.js".to_string(),
+            },
+            "pi",
         ));
     }
 }

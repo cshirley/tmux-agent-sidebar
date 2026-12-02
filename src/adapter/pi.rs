@@ -18,8 +18,11 @@ fn normalize_tool_name(raw: &str) -> String {
         "read" => CanonicalTool::Read,
         "write" => CanonicalTool::Write,
         "edit" | "multiedit" => CanonicalTool::Edit,
-        "glob" => CanonicalTool::Glob,
+        // pi's `find` takes a glob `pattern`; `ls` lists a directory `path`.
+        // Both are file-discovery tools, so they share Glob's color + label.
+        "glob" | "find" | "ls" => CanonicalTool::Glob,
         "grep" => CanonicalTool::Grep,
+        "powershell" => CanonicalTool::PowerShell,
         "webfetch" => CanonicalTool::WebFetch,
         "websearch" => CanonicalTool::WebSearch,
         "task" | "subagent" => CanonicalTool::Agent,
@@ -37,9 +40,75 @@ fn normalize_tool_input(tool_name: &str, input: Value) -> Value {
     };
     let rewrites: &[(&str, &str)] = match tool_name {
         "Read" | "Write" | "Edit" => &[("filePath", "file_path"), ("path", "file_path")],
+        // `ls` has only `path`; `find` already carries `pattern`.
+        "Glob" => &[("path", "pattern")],
         _ => &[],
     };
     copy_keys(&mut map, rewrites);
+    if tool_name == CanonicalTool::Agent.as_str()
+        && !map.contains_key("description")
+        && let Some(description) = subagent_description(&map)
+    {
+        map.insert("description".into(), Value::String(description));
+    }
+    Value::Object(map)
+}
+
+fn str_field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or("").trim()
+}
+
+/// Build the `description` fallback that `label_agent` shows when the
+/// subagent returned no text. pi's `subagent` tool takes `{agent, task}`
+/// for one child or `tasks[]` / `chain[]` of those for several.
+fn subagent_description(map: &Map<String, Value>) -> Option<String> {
+    for key in ["tasks", "chain"] {
+        let Some(list) = map.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        if list.is_empty() {
+            continue;
+        }
+        let names: Vec<&str> = list
+            .iter()
+            .filter_map(Value::as_object)
+            .map(|item| str_field(item, "agent").unwrap_or("subagent"))
+            .collect();
+        return Some(format!("{} {}: {}", list.len(), key, names.join(", ")));
+    }
+    let agent = str_field(map, "agent").or_else(|| str_field(map, "subagent_type"));
+    let task = str_field(map, "task")
+        .or_else(|| str_field(map, "prompt"))
+        .map(first_line);
+    match (agent, task) {
+        (Some(a), Some(t)) => Some(format!("{a}: {t}")),
+        (Some(a), None) => Some(a.to_string()),
+        (None, Some(t)) => Some(t.to_string()),
+        (None, None) => None,
+    }
+}
+
+/// The pi extension wraps the tool result as `{isError, result: {content,
+/// details}}`. Label strategies read `content` at the top level (Claude
+/// shape), so lift the inner result up while keeping `isError`.
+fn normalize_tool_response(response: Value) -> Value {
+    let Value::Object(mut map) = response else {
+        return response;
+    };
+    if !map.contains_key("content")
+        && let Some(Value::Object(inner)) = map.remove("result")
+    {
+        for (k, v) in inner {
+            map.entry(k).or_insert(v);
+        }
+    }
     Value::Object(map)
 }
 
@@ -115,7 +184,10 @@ impl EventAdapter for PiAdapter {
                 Some(AgentEvent::ActivityLog {
                     tool_name,
                     tool_input,
-                    tool_response: json_value_or_null(input, "tool_response"),
+                    tool_response: normalize_tool_response(json_value_or_null(
+                        input,
+                        "tool_response",
+                    )),
                 })
             }
             "subagent-start" => {
@@ -166,6 +238,103 @@ mod tests {
             AgentEvent::ActivityLog { tool_name, .. } => assert_eq!(tool_name, "Bash"),
             other => panic!("expected ActivityLog, got {:?}", other),
         }
+    }
+
+    /// Parse a pi `activity-log` payload and run it through the same label
+    /// extraction the hook handler uses, returning `(tool_name, label)`.
+    fn activity_label(payload: Value) -> (String, String) {
+        match PiAdapter.parse("activity-log", &payload).unwrap() {
+            AgentEvent::ActivityLog {
+                tool_name,
+                tool_input,
+                tool_response,
+            } => {
+                let label =
+                    crate::cli::label::extract_tool_label(&tool_name, &tool_input, &tool_response);
+                (tool_name, label)
+            }
+            other => panic!("expected ActivityLog, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn activity_labels_for_pi_builtin_tools() {
+        let cases = [
+            (
+                json!({"tool_name": "bash", "tool_input": {"command": "cargo test"}}),
+                "Bash",
+                "cargo test",
+            ),
+            (
+                json!({"tool_name": "read", "tool_input": {"path": "/repo/src/main.rs"}}),
+                "Read",
+                "main.rs",
+            ),
+            (
+                json!({"tool_name": "write", "tool_input": {"path": "/repo/a.txt", "content": "x"}}),
+                "Write",
+                "a.txt",
+            ),
+            (
+                json!({"tool_name": "edit", "tool_input": {"path": "/repo/lib.rs", "edits": []}}),
+                "Edit",
+                "lib.rs",
+            ),
+            (
+                json!({"tool_name": "grep", "tool_input": {"pattern": "fn main", "path": "src"}}),
+                "Grep",
+                "fn main",
+            ),
+            (
+                json!({"tool_name": "find", "tool_input": {"pattern": "**/*.rs", "path": "src"}}),
+                "Glob",
+                "**/*.rs",
+            ),
+            (
+                json!({"tool_name": "ls", "tool_input": {"path": "src/ui"}}),
+                "Glob",
+                "src/ui",
+            ),
+        ];
+        for (payload, want_tool, want_label) in cases {
+            assert_eq!(
+                activity_label(payload),
+                (want_tool.to_string(), want_label.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn activity_label_subagent_prefers_wrapped_result_text() {
+        let (tool, label) = activity_label(json!({
+            "tool_name": "subagent",
+            "tool_input": {"agent": "review-code", "task": "Review the diff\nmore"},
+            "tool_response": {
+                "isError": false,
+                "result": {"content": [{"type": "text", "text": "No issues found"}]},
+            },
+        }));
+        assert_eq!(tool, "Agent");
+        assert_eq!(label, "No issues found");
+    }
+
+    #[test]
+    fn activity_label_subagent_falls_back_to_agent_and_task() {
+        let (_, single) = activity_label(json!({
+            "tool_name": "subagent",
+            "tool_input": {"agent": "review-code", "task": "Review the diff\nmore"},
+            "tool_response": {"isError": true, "result": null},
+        }));
+        assert_eq!(single, "review-code: Review the diff");
+
+        let (_, parallel) = activity_label(json!({
+            "tool_name": "subagent",
+            "tool_input": {"tasks": [
+                {"agent": "review-code", "task": "a"},
+                {"agent": "review-security", "task": "b"},
+            ]},
+        }));
+        assert_eq!(parallel, "2 tasks: review-code, review-security");
     }
 
     #[test]

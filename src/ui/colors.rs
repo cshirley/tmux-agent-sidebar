@@ -64,7 +64,7 @@ impl Default for ColorTheme {
             agent_claude: Color::Indexed(174),
             agent_codex: Color::Indexed(141),
             agent_opencode: Color::Indexed(117),
-            agent_pi: Color::Indexed(141),
+            agent_pi: Color::Indexed(212),
             pet_body: Color::Indexed(208),
             pet_eye: Color::Indexed(114),
             text_active: Color::Indexed(255),
@@ -247,6 +247,7 @@ mod tests {
         assert_eq!(theme.agent_color(&AgentType::Claude), Color::Indexed(174));
         assert_eq!(theme.agent_color(&AgentType::Codex), Color::Indexed(141));
         assert_eq!(theme.agent_color(&AgentType::OpenCode), Color::Indexed(117));
+        assert_eq!(theme.agent_color(&AgentType::Pi), Color::Indexed(212));
         assert_eq!(theme.agent_color(&AgentType::Unknown), theme.status_unknown);
     }
 

@@ -1,6 +1,88 @@
 use crate::tmux;
 
 use super::super::context::{append_subagent, drain_pending_teardowns, remove_subagent};
+use serde_json::Value;
+
+fn sanitize_subagent_type(raw: &str) -> String {
+    raw.replace(',', " ").trim().to_string()
+}
+
+/// Pi extension sends the full desired tree in one hook (avoids lost-update
+/// races and supports `tasks[]` / concurrent tool calls).
+pub(in crate::cli::hook) fn on_subagent_sync(pane: &str, input: &Value) -> i32 {
+    let entries = input
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice());
+    let Some(entries) = entries else {
+        return 0;
+    };
+    with_pane_subagents_lock(pane, || {
+        let mut parts: Vec<String> = Vec::new();
+        for entry in entries {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let ty = obj
+                .get("agent_type")
+                .and_then(|v| v.as_str())
+                .map(sanitize_subagent_type)
+                .filter(|s| !s.is_empty());
+            let id = obj
+                .get("agent_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let (Some(ty), Some(id)) = (ty, id) {
+                parts.push(format!("{}:{}", ty, id));
+            }
+        }
+        if parts.is_empty() {
+            tmux::unset_pane_option(pane, tmux::PANE_SUBAGENTS);
+        } else {
+            tmux::set_pane_option(pane, tmux::PANE_SUBAGENTS, &parts.join(","));
+        }
+    });
+    0
+}
+
+/// Serialize read-modify-write on `@pane_subagents`. Pi / dev harness can fire
+/// several `subagent-start` hooks at once (parallel Task/subagent tools); without
+/// a lock, each hook reads the same pre-append list and the last writer wins.
+fn with_pane_subagents_lock<R>(pane: &str, f: impl FnOnce() -> R) -> R {
+    #[cfg(unix)]
+    {
+        use std::fs::OpenOptions;
+        use std::os::unix::io::AsRawFd;
+
+        let encoded = pane.replace('%', "_");
+        let lock_path = format!("/tmp/tmux-agent-sidebar-subagents{}.lock", encoded);
+        // Degrade to an unlocked update rather than crashing the hook when
+        // the lock file cannot be opened (e.g. read-only /tmp).
+        let Ok(file) = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+        else {
+            return f();
+        };
+        let fd = file.as_raw_fd();
+        // SAFETY: flock on a dedicated lock file; LOCK_EX/UN paired on same fd.
+        unsafe {
+            libc::flock(fd, libc::LOCK_EX);
+        }
+        let result = f();
+        unsafe {
+            libc::flock(fd, libc::LOCK_UN);
+        }
+        result
+    }
+    #[cfg(not(unix))]
+    {
+        f()
+    }
+}
 
 pub(in crate::cli::hook) fn on_subagent_start(
     pane: &str,
@@ -13,9 +95,11 @@ pub(in crate::cli::hook) fn on_subagent_start(
     let Some(id) = agent_id.filter(|s| !s.is_empty()) else {
         return 0;
     };
-    let current = tmux::get_pane_option_value(pane, tmux::PANE_SUBAGENTS);
-    let new_val = append_subagent(&current, agent_type, id);
-    tmux::set_pane_option(pane, tmux::PANE_SUBAGENTS, &new_val);
+    with_pane_subagents_lock(pane, || {
+        let current = tmux::get_pane_option_value(pane, tmux::PANE_SUBAGENTS);
+        let new_val = append_subagent(&current, agent_type, id);
+        tmux::set_pane_option(pane, tmux::PANE_SUBAGENTS, &new_val);
+    });
     0
 }
 
@@ -23,18 +107,20 @@ pub(in crate::cli::hook) fn on_subagent_stop(pane: &str, agent_id: Option<&str>)
     let Some(id) = agent_id.filter(|s| !s.is_empty()) else {
         return 0;
     };
-    let current = tmux::get_pane_option_value(pane, tmux::PANE_SUBAGENTS);
-    let drained_to_empty = match remove_subagent(&current, id) {
-        None => false,
-        Some(new_val) if new_val.is_empty() => {
-            tmux::unset_pane_option(pane, tmux::PANE_SUBAGENTS);
-            true
+    let drained_to_empty = with_pane_subagents_lock(pane, || {
+        let current = tmux::get_pane_option_value(pane, tmux::PANE_SUBAGENTS);
+        match remove_subagent(&current, id) {
+            None => false,
+            Some(new_val) if new_val.is_empty() => {
+                tmux::unset_pane_option(pane, tmux::PANE_SUBAGENTS);
+                true
+            }
+            Some(new_val) => {
+                tmux::set_pane_option(pane, tmux::PANE_SUBAGENTS, &new_val);
+                false
+            }
         }
-        Some(new_val) => {
-            tmux::set_pane_option(pane, tmux::PANE_SUBAGENTS, &new_val);
-            false
-        }
-    };
+    });
     // Once the last subagent stops, replay any teardown that was deferred
     // because subagents were active when SessionEnd / WorktreeRemove fired.
     if drained_to_empty {
@@ -57,6 +143,36 @@ mod tests {
             enabled: false,
             events: Default::default(),
         }
+    }
+
+    #[test]
+    fn on_subagent_sync_replaces_full_list() {
+        let _guard = tmux::test_mock::install();
+        let pane = "%SUB_SYNC";
+        use serde_json::json;
+        on_subagent_sync(
+            pane,
+            &json!({
+                "entries": [
+                    {"agent_type": "review-code", "agent_id": "call-1:0"},
+                    {"agent_type": "review-security", "agent_id": "call-1:1"},
+                ]
+            }),
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
+            Some("review-code:call-1:0,review-security:call-1:1")
+        );
+        on_subagent_sync(
+            pane,
+            &json!({"entries": [{"agent_type": "review-code", "agent_id": "call-1:0"}]}),
+        );
+        assert_eq!(
+            tmux::test_mock::get(pane, tmux::PANE_SUBAGENTS).as_deref(),
+            Some("review-code:call-1:0")
+        );
+        on_subagent_sync(pane, &json!({"entries": []}));
+        assert!(!tmux::test_mock::contains(pane, tmux::PANE_SUBAGENTS));
     }
 
     #[test]

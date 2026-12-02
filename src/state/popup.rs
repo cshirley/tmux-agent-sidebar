@@ -210,10 +210,7 @@ impl AppState {
         repo_root: String,
         anchor_y: Option<u16>,
     ) {
-        let default_agent = crate::tmux::get_option(crate::worktree::AGENT_OPTION)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| crate::worktree::DEFAULT_AGENT.to_string());
-        let agent_idx = crate::worktree::agent_index_for(&default_agent);
+        let agent_idx = crate::worktree::agent_index_for(&self.spawn_default_agent);
         self.popup = PopupState::SpawnInput {
             input: String::new(),
             target_repo: repo_name,
@@ -701,6 +698,21 @@ mod tests {
             assert!(area.is_none());
         } else {
             panic!("expected SpawnInput, got {:?}", state.popup);
+        }
+    }
+
+    #[test]
+    fn open_spawn_input_preselects_configured_default_agent() {
+        let mut state = AppState::new("%99".into());
+        state.spawn_default_agent = "pi".into();
+        state.open_spawn_input_for_repo("alpha".into(), "/tmp/alpha".into(), None);
+        match &state.popup {
+            PopupState::SpawnInput { agent_idx, .. } => assert_eq!(
+                crate::worktree::AGENTS[*agent_idx],
+                "pi",
+                "configured default agent should be preselected"
+            ),
+            other => panic!("expected SpawnInput, got {:?}", other),
         }
     }
 
